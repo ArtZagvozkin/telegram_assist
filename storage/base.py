@@ -8,13 +8,16 @@ class BaseContextStore(ABC):
     """Базовый интерфейс для хранилища контекста (память, Redis, БД и т.п.)."""
 
     @abstractmethod
-    def get_history(self, user_id: int) -> List[Dict[str, Any]]:
+    def get_history(self, chat_id: int) -> List[Dict[str, Any]]:
+        """Вернуть историю сообщений для конкретного чата."""
         raise NotImplementedError
 
     @abstractmethod
-    def append_message(self, user_id: int, message: Dict[str, Any]) -> None:
+    def append_message(self, chat_id: int, message: Dict[str, Any]) -> None:
+        """Добавить сообщение в историю чата."""
         raise NotImplementedError
 
     @abstractmethod
-    def reset(self, user_id: int) -> None:
+    def reset(self, chat_id: int) -> None:
+        """Сбросить историю для чата."""
         raise NotImplementedError

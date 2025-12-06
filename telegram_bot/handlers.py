@@ -73,31 +73,25 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
             await message.reply_text("Привет! Чем могу помочь?")
 
     async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        user = update.effective_user
+        chat = update.effective_chat
         message = update.message
 
-        if not user or not message:
-            logger.warning("Reset called without proper user/message: %s", update)
+        if not chat or not message:
+            logger.warning("Reset called without proper chat/message: %s", update)
             return
 
-        user_id = user.id
-        context_store.reset(user_id)
+        chat_id = chat.id
+        context_store.reset(chat_id)
 
-        logger.info("Context reset for user %s", user_id)
-        await message.reply_text("Контекст очищен 🧹")
+        logger.info("Context reset for chat %s", chat_id)
+        await message.reply_text("Контекст чата очищен 🧹")
 
-    async def process_user_message(
-        user_id: int,
+    async def process_chat_turn(
+        chat_id: int,
         message: Message,
-        user_message: dict,
     ) -> None:
-        """
-        Общая логика работы с контекстом и LLM.
-        Используется и для обычных сообщений, и для /ask.
-        """
-        # Работа с контекстом
-        context_store.append_message(user_id, user_message)
-        history = context_store.get_history(user_id)
+        """Общая логика работы с контекстом и LLM."""
+        history = context_store.get_history(chat_id)
 
         messages_for_llm = [
             {"role": "system", "content": SYSTEM_PROMPT}
@@ -107,27 +101,27 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
         try:
             assistant_response = await llm_client.generate(messages_for_llm)
             if not assistant_response:
-                logger.error("LLM returned empty text for user %s", user_id)
+                logger.error("LLM returned empty text for chat %s", chat_id)
                 await message.reply_text("Не смог получить ответ от модели 😔")
                 return
 
             # Сохраняем ответ ассистента в контекст
             context_store.append_message(
-                user_id,
+                chat_id,
                 {"role": "assistant", "content": assistant_response},
             )
 
             await send_reply(message, assistant_response)
 
         except LLMQuotaExceededError:
-            logger.warning("LLM quota exceeded (Gemini 429) for user %s", user_id)
+            logger.warning("LLM quota exceeded (Gemini 429) for chat %s", chat_id)
             await message.reply_text(
                 "Исчерпан доступный лимит запросов к модели. "
                 "Лимит скоро обновится. Пожалуйста, попробуй ещё раз чуть позже 🙂"
             )
 
         except LLMOverloadedError:
-            logger.warning("LLM overloaded (Gemini 503) for user %s", user_id)
+            logger.warning("LLM overloaded (Gemini 503) for chat %s", chat_id)
             await message.reply_text(
                 "Сейчас модель перегружена и временно недоступна. "
                 "Пожалуйста, попробуй ещё раз чуть позже 🙂"
@@ -135,7 +129,7 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
 
         except LLMError:
             logger.exception(
-                "LLMError while getting response from LLM for user %s", user_id
+                "LLMError while getting response from LLM for chat %s", chat_id
             )
             await message.reply_text(
                 "Возникла ошибка при обращении к модели. "
@@ -145,7 +139,7 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
 
         except Exception:
             logger.exception(
-                "Unexpected error while processing message for user %s", user_id
+                "Unexpected error while processing message for chat %s", chat_id
             )
             await message.reply_text("Произошла непредвиденная ошибка, попробуйте позже.")
 
@@ -157,46 +151,13 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
             return
 
         chat = message.chat
+        chat_id = chat.id
         bot = context.bot
 
         bot_username = bot.username or ""
         bot_mention = f"@{bot_username}".lower() if bot_username else ""
 
-        # --- Фильтрация для групп ---
-        if chat.type in ("group", "supergroup"):
-            directed_to_bot = False
-
-            # 1) Если это ответ на сообщение бота - считаем, что адресовано боту
-            if (
-                message.reply_to_message
-                and message.reply_to_message.from_user
-                and message.reply_to_message.from_user.id == bot.id
-            ):
-                directed_to_bot = True
-            else:
-                # 2) Ищем явное упоминание @bot_username в entities/caption_entities
-                text = message.text or message.caption or ""
-                entities = list(message.entities or ()) + list(message.caption_entities or ())
-
-                if bot_mention and text:
-                    for ent in entities:
-                        if ent.type == "mention":
-                            mention_text = text[ent.offset: ent.offset + ent.length]
-                            if mention_text.lower() == bot_mention:
-                                directed_to_bot = True
-                                break
-
-            if not directed_to_bot:
-                logger.debug(
-                    "Ignoring group message not addressed to bot: chat_id=%s message_id=%s",
-                    chat.id,
-                    message.message_id,
-                )
-                return
-
-        user_id = user.id
-        logger.info("User id: %s", user_id)
-
+        # Сначала парсим сообщение
         parsed = await parse_message(message)
         if parsed is None:
             logger.warning("parse_message returned None")
@@ -211,6 +172,7 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
             )
             return
 
+        # В группах удаляем @ask_arty_bot из начала текста, чтобы он не засорял контекст
         if chat.type in ("group", "supergroup") and bot_mention:
             content = user_message.get("content")
             if isinstance(content, str):
@@ -218,28 +180,80 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
                 if lowered.startswith(bot_mention):
                     cleaned = content[len(bot_mention):].lstrip(" \t,:;-")
                     if cleaned:
-                        logger.debug("Stripped bot mention from content: %r -> %r", content, cleaned)
+                        logger.info("Stripped bot mention from content: %r -> %r", content, cleaned)
                         user_message["content"] = cleaned
 
-        await process_user_message(user_id, message, user_message)
+        # Помечаем автора сообщения
+        if chat.type in ("group", "supergroup"):
+            content = user_message.get("content")
+            if isinstance(content, str) and content.strip():
+                if user.username:
+                    display_name = f"@{user.username}"
+                else:
+                    display_name = user.full_name or f"user_{user.id}"
+                labeled = f"{display_name}: {content}"
+                logger.info("Labeled group message for context: %r -> %r", content, labeled)
+                user_message["content"] = labeled
+
+        # Сохраняем пользовательское сообщение в контекст чата
+        context_store.append_message(chat_id, user_message)
+
+        # Решаем, нужно ли боту отвечать
+        should_respond = True
+
+        if chat.type in ("group", "supergroup"):
+            should_respond = False
+
+            # Если это ответ на сообщение бота - считаем, что адресовано боту
+            if (
+                message.reply_to_message
+                and message.reply_to_message.from_user
+                and message.reply_to_message.from_user.id == bot.id
+            ):
+                should_respond = True
+            else:
+                # Ищем явное упоминание @bot_username в entities/caption_entities
+                text = message.text or message.caption or ""
+                entities = list(message.entities or ()) + list(message.caption_entities or ())
+
+                if bot_mention and text:
+                    for ent in entities:
+                        if ent.type == "mention":
+                            mention_text = text[ent.offset: ent.offset + ent.length]
+                            if mention_text.lower() == bot_mention:
+                                should_respond = True
+                                break
+
+            if not should_respond:
+                logger.info(
+                    "Ignoring group message not addressed to bot (but stored in context): "
+                    "chat_id=%s message_id=%s",
+                    chat.id,
+                    message.message_id,
+                )
+                return
+
+        logger.info("Processing message in chat %s", chat_id)
+        await process_chat_turn(chat_id, message)
 
     async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
-        Обработчик команды /ask для работы в группах.
+        Обработчик команды /ask для работы в группах и личке.
         Примеры:
-        - /ask почему не работает редирект?
-        - /ask@ask_arty_bot почему не работает редирект?
-        - ответом на сообщение: /ask
+            - /ask почему не работает редирект?
+            - /ask@ask_arty_bot почему не работает редирект?
+            - ответом на сообщение: /ask
         """
         message = update.message
+        chat = update.effective_chat
         user = update.effective_user
 
-        if message is None or user is None:
-            logger.warning("Ask called without message or user: %s", update)
+        if message is None or user is None or chat is None:
+            logger.warning("Ask called without message/user/chat: %s", update)
             return
 
-        user_id = user.id
-        logger.info("User %s called /ask in chat %s", user_id, message.chat_id)
+        chat_id = chat.id
+        logger.info("User %s called /ask in chat %s", user.id, chat_id)
 
         # Берём сырой текст (команда + вопрос)
         full_text = message.text or message.caption or ""
@@ -283,7 +297,21 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
             "content": question_text,
         }
 
-        await process_user_message(user_id, message, user_message)
+        # Помечаем, кто задал вопрос через /ask
+        if chat.type in ("group", "supergroup"):
+            content = user_message.get("content")
+            if isinstance(content, str) and content.strip():
+                if user.username:
+                    display_name = f"@{user.username}"
+                else:
+                    display_name = user.full_name or f"user_{user.id}"
+                labeled = f"{display_name}: {content}"
+                logger.info("Labeled /ask message for context: %r -> %r", content, labeled)
+                user_message["content"] = labeled
+
+        context_store.append_message(chat_id, user_message)
+
+        await process_chat_turn(chat_id, message)
 
     return [
         CommandHandler("start", start),
