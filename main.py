@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import asyncio
 from telegram.ext import ApplicationBuilder
 from telegram_bot.handlers import create_handlers
 
@@ -12,17 +13,11 @@ def build_llm_client():
     if LLM_PROVIDER == "gemini":
         logger.info("Using Gemini LLM provider")
         return GeminiClient()
-    # elif LLM_PROVIDER == "openai":
-    #     logger.info("Using openai LLM provider")
-    #     return OpenAIClient(...)
-    # elif LLM_PROVIDER == "ollama":
-        # logger.info("Using ollama LLM provider")
-    #     return OllamaClient(...)
     else:
         raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 
-def main() -> None:
+async def async_main() -> None:
     llm_client = build_llm_client()
     context_store = MemoryContextStore(max_history=MAX_HISTORY)
 
@@ -32,7 +27,23 @@ def main() -> None:
     for h in handlers:
         application.add_handler(h)
 
-    application.run_polling()
+    await application.initialize()
+    try:
+        await application.start()
+        await application.updater.start_polling()
+
+        stop_event = asyncio.Event()
+        await stop_event.wait()
+
+    finally:
+        if application.updater:
+            await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
+
+
+def main() -> None:
+    asyncio.run(async_main())
 
 
 if __name__ == "__main__":

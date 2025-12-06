@@ -56,7 +56,7 @@ async def send_reply(message: Message, text: str) -> None:
             )
             await message.reply_text(
                 "Я подготовил ответ, но Telegram не смог его принять из-за форматирования. "
-                "Попробуй задать вопрос ещё раз или чуть короче 🙂"
+                "Попробуй задать вопрос ещё раз 🙂"
             )
             break
 
@@ -86,31 +86,15 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
         logger.info("Context reset for user %s", user_id)
         await message.reply_text("Контекст очищен 🧹")
 
-    async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        message = update.message
-        user = update.effective_user
-        if message is None or user is None:
-            logger.warning("Update without message or user: %s", update)
-            return
-
-        user_id = user.id
-        logger.info("User id: %s", user_id)
-
-        # Парсим входящее сообщение
-        parsed = await parse_message(message)
-        if parsed is None:
-            logger.warning("parse_message returned None")
-            await message.reply_text("Пока я понимаю только текст, изображения, файлы и аудио 🙂")
-            return
-
-        user_message = to_chat_message(parsed)
-        if user_message is None:
-            logger.warning("No text or supported media found, exiting")
-            await message.reply_text(
-                "Пока я понимаю только текст, изображения, файлы и аудио 🙂"
-            )
-            return
-
+    async def process_user_message(
+        user_id: int,
+        message: Message,
+        user_message: dict,
+    ) -> None:
+        """
+        Общая логика работы с контекстом и LLM.
+        Используется и для обычных сообщений, и для /ask.
+        """
         # Работа с контекстом
         context_store.append_message(user_id, user_message)
         history = context_store.get_history(user_id)
@@ -165,8 +149,145 @@ def create_handlers(llm_client: LLMClient, context_store: BaseContextStore):
             )
             await message.reply_text("Произошла непредвиденная ошибка, попробуйте позже.")
 
+    async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.message
+        user = update.effective_user
+        if message is None or user is None:
+            logger.warning("Update without message or user: %s", update)
+            return
+
+        chat = message.chat
+        bot = context.bot
+
+        bot_username = bot.username or ""
+        bot_mention = f"@{bot_username}".lower() if bot_username else ""
+
+        # --- Фильтрация для групп ---
+        if chat.type in ("group", "supergroup"):
+            directed_to_bot = False
+
+            # 1) Если это ответ на сообщение бота - считаем, что адресовано боту
+            if (
+                message.reply_to_message
+                and message.reply_to_message.from_user
+                and message.reply_to_message.from_user.id == bot.id
+            ):
+                directed_to_bot = True
+            else:
+                # 2) Ищем явное упоминание @bot_username в entities/caption_entities
+                text = message.text or message.caption or ""
+                entities = list(message.entities or ()) + list(message.caption_entities or ())
+
+                if bot_mention and text:
+                    for ent in entities:
+                        if ent.type == "mention":
+                            mention_text = text[ent.offset: ent.offset + ent.length]
+                            if mention_text.lower() == bot_mention:
+                                directed_to_bot = True
+                                break
+
+            if not directed_to_bot:
+                logger.debug(
+                    "Ignoring group message not addressed to bot: chat_id=%s message_id=%s",
+                    chat.id,
+                    message.message_id,
+                )
+                return
+
+        user_id = user.id
+        logger.info("User id: %s", user_id)
+
+        parsed = await parse_message(message)
+        if parsed is None:
+            logger.warning("parse_message returned None")
+            await message.reply_text("Пока я понимаю только текст, изображения, файлы и аудио 🙂")
+            return
+
+        user_message = to_chat_message(parsed)
+        if user_message is None:
+            logger.warning("No text or supported media found, exiting")
+            await message.reply_text(
+                "Пока я понимаю только текст, изображения, файлы и аудио 🙂"
+            )
+            return
+
+        if chat.type in ("group", "supergroup") and bot_mention:
+            content = user_message.get("content")
+            if isinstance(content, str):
+                lowered = content.lower()
+                if lowered.startswith(bot_mention):
+                    cleaned = content[len(bot_mention):].lstrip(" \t,:;-")
+                    if cleaned:
+                        logger.debug("Stripped bot mention from content: %r -> %r", content, cleaned)
+                        user_message["content"] = cleaned
+
+        await process_user_message(user_id, message, user_message)
+
+    async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """
+        Обработчик команды /ask для работы в группах.
+        Примеры:
+        - /ask почему не работает редирект?
+        - /ask@ask_arty_bot почему не работает редирект?
+        - ответом на сообщение: /ask
+        """
+        message = update.message
+        user = update.effective_user
+
+        if message is None or user is None:
+            logger.warning("Ask called without message or user: %s", update)
+            return
+
+        user_id = user.id
+        logger.info("User %s called /ask in chat %s", user_id, message.chat_id)
+
+        # Берём сырой текст (команда + вопрос)
+        full_text = message.text or message.caption or ""
+        full_text = full_text.strip()
+
+        # Вырезаем саму команду /ask или /ask@botname по данным из entities
+        question_text = ""
+        if full_text:
+            entities = message.entities or []
+            command_end = 0
+            for ent in entities:
+                # Команда должна идти с самого начала сообщения
+                if ent.type == "bot_command" and ent.offset == 0:
+                    command_end = ent.offset + ent.length
+                    break
+
+            if command_end > 0 and command_end <= len(full_text):
+                question_text = full_text[command_end:].strip()
+            else:
+                if full_text.startswith("/ask"):
+                    parts = full_text.split(maxsplit=1)
+                    question_text = parts[1].strip() if len(parts) > 1 else ""
+
+        # Если после /ask текста нет — попробуем взять текст из reply
+        if not question_text:
+            if message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
+                question_text = (message.reply_to_message.text
+                                 or message.reply_to_message.caption
+                                 or "").strip()
+
+        if not question_text:
+            await message.reply_text(
+                "После команды /ask нужно написать вопрос 🙂\n"
+                "Например:\n"
+                "/ask объясни, что означает этот термин"
+            )
+            return
+
+        user_message = {
+            "role": "user",
+            "content": question_text,
+        }
+
+        await process_user_message(user_id, message, user_message)
+
     return [
         CommandHandler("start", start),
+        CommandHandler("ask", ask),
         CommandHandler("reset", reset),
         MessageHandler(
             (filters.TEXT & ~filters.COMMAND)
