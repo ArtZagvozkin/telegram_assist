@@ -21,3 +21,8 @@ class BaseContextStore(ABC):
     def reset(self, chat_id: int) -> None:
         """Сбросить историю для чата."""
         raise NotImplementedError
+
+    def has_history(self, chat_id: int) -> bool:
+        """Возвращает True, если у чата есть хотя бы одно сообщение."""
+        history = self.get_history(chat_id)
+        return bool(history)

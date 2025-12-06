@@ -23,3 +23,6 @@ class MemoryContextStore(BaseContextStore):
 
     def reset(self, chat_id: int) -> None:
         self._store.pop(chat_id, None)
+
+    def has_history(self, chat_id: int) -> bool:
+        return chat_id in self._store and len(self._store[chat_id]) > 0
