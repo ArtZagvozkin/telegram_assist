@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
-import asyncio
 from telegram.ext import ApplicationBuilder
-from telegram_bot.handlers import create_handlers
+from telegram.request import HTTPXRequest
+from telegram.error import TimedOut, NetworkError
 
 from config import TELEGRAM_TOKEN, MAX_HISTORY, LLM_PROVIDER, logger
-from llm.gemini_client import GeminiClient
+from telegram_bot.handlers import create_handlers
 from storage.memory import MemoryContextStore
+from llm.gemini_client import GeminiClient
 
 
 def build_llm_client():
@@ -17,33 +18,46 @@ def build_llm_client():
         raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 
-async def async_main() -> None:
+def main() -> None:
+    request = HTTPXRequest(
+        connect_timeout=10.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=10.0,
+    )
+
+    application = (
+        ApplicationBuilder()
+        .token(TELEGRAM_TOKEN)
+        .request(request)
+        .build()
+    )
+
     llm_client = build_llm_client()
     context_store = MemoryContextStore(max_history=MAX_HISTORY)
-
-    application = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
 
     handlers = create_handlers(llm_client, context_store)
     for h in handlers:
         application.add_handler(h)
 
-    await application.initialize()
+    logger.info("Starting Telegram bot polling...")
     try:
-        await application.start()
-        await application.updater.start_polling()
-
-        stop_event = asyncio.Event()
-        await stop_event.wait()
-
-    finally:
-        if application.updater:
-            await application.updater.stop()
-        await application.stop()
-        await application.shutdown()
-
-
-def main() -> None:
-    asyncio.run(async_main())
+        application.run_polling()
+    except TimedOut:
+        logger.error(
+            "Telegram TimedOut during bot startup or operation",
+            exc_info=True,
+        )
+    except NetworkError:
+        logger.error(
+            "A network-related error occurred while the bot was running.",
+            exc_info=True,
+        )
+    except Exception:
+        logger.exception(
+            "Fatal error while running application.run_polling()",
+            exc_info=True,
+        )
 
 
 if __name__ == "__main__":

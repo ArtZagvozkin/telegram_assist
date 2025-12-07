@@ -2,6 +2,31 @@ import os
 from dotenv import load_dotenv
 from logger import setup_logger
 
+DISALLOWED_FILE_EXTENSIONS = [
+    # Executables / binaries (Windows)
+    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx",
+    ".msi", ".msp", ".mst", ".pyd", ".mui", ".ax",
+
+    # Executables (Linux / Unix)
+    ".elf", ".so", ".ko", ".run",
+
+    # macOS apps
+    ".dmg", ".pkg", ".app",
+
+    # Installers / packages
+    ".apk", ".deb", ".rpm",
+
+    # Disk / firmware / virtualization images
+    ".iso", ".img", ".bin", ".rom",
+    ".vhd", ".vhdx", ".qcow", ".qcow2", ".vmdk", ".vdi",
+    ".efi",
+
+    # Archives / compressed containers
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ".lz", ".lzma", ".lz4", ".zst", ".cab", ".ar", ".cpio",
+    ".pak", ".pack",
+]
+
 logger = setup_logger()
 
 load_dotenv()
@@ -20,6 +45,7 @@ if not GEMINI_API_KEY:
 # --- Limits ---
 MAX_HISTORY = 10
 MAX_TELEGRAM_MESSAGE_LEN = 4000
+MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MiB
 
 # --- LLM ---
 GEMINI_MODEL = "gemini-2.5-flash-lite-preview-09-2025"
